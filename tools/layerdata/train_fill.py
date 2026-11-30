@@ -211,6 +211,30 @@ def build_gen(base=32):
     return G()
 
 
+MIGAN_URL = 'https://github.com/Sanster/models/releases/download/migan/migan_traced.pt'
+
+
+def build_migan(path):
+    """MI-GAN (Picsart AI Research, MIT) - the fill model the app already ships - as a starting point.
+    Same input / output as in the app: x = [0.5 - hole, picture * (1 - hole)] in -1..1, 512 x 512, out -1..1."""
+    import torch, torch.nn as nn
+    if not os.path.exists(path):
+        torch.hub.download_url_to_file(MIGAN_URL, path)
+    core = torch.jit.load(path, map_location='cpu')
+
+    class M(nn.Module):
+        def __init__(s):
+            super().__init__()
+            s.core = core
+
+        def forward(s, img, mask):
+            x = torch.cat([0.5 - mask, (img * 2 - 1) * (1 - mask)], 1)
+            y = (s.core(x) + 1) / 2
+            return img * (1 - mask) + y.clamp(0, 1) * mask
+
+    return M()
+
+
 def build_disc(base=48):
     import torch.nn as nn
     sn = nn.utils.spectral_norm
@@ -262,6 +286,7 @@ def main():
     ap.add_argument('--workers', type=int, default=4)
     ap.add_argument('--limit', type=int, default=0)
     ap.add_argument('--hours', type=float, default=10.5, help='stop and export before Kaggle\'s 12 h limit')
+    ap.add_argument('--init', default='', help='migan = fine-tune the MI-GAN the app already uses (recommended)')
     a = ap.parse_args()
     import torch
     os.makedirs(a.out, exist_ok=True)
@@ -273,7 +298,16 @@ def main():
     nval = max(8, len(dirs) // 100)
     val, tr = dirs[:nval], dirs[nval:]
     print(len(tr), 'train,', len(val), 'check', dev, flush=True)
-    G, D = build_gen().to(dev), build_disc().to(dev)
+    migan = a.init == 'migan'
+    G = (build_migan(os.path.join(a.out, 'migan_traced.pt')) if migan else build_gen()).to(dev)
+    D = build_disc().to(dev)
+    if migan:
+        a.lr = min(a.lr, 2e-5)                  # gentle: keep what it already knows
+        G.eval()
+        with torch.no_grad():                   # score the starting point on the same check set
+            base = [((torch.abs(G(i.to(dev), m.to(dev)) - t.to(dev)) * m.to(dev)).sum() / (m.sum() * 3 + 1)).item()
+                    for i, m, t in torch.utils.data.DataLoader(FillData(val, a.size, 99), batch_size=a.batch)]
+        print(f'== before fine-tuning: hole error {np.mean(base):.4f}', flush=True)
     print('generator', sum(p.numel() for p in G.parameters()) / 1e6, 'M params')
     if torch.cuda.device_count() > 1:
         Gp, Dp = torch.nn.DataParallel(G), torch.nn.DataParallel(D)
@@ -287,7 +321,7 @@ def main():
     t0, best, step = time.time(), 1e9, 0
     for ep in range(a.epochs):
         G.train(); D.train()
-        adv_on = ep >= 1
+        adv_on = ep >= (0 if migan else 1)
         for img, m, tgt in dl:
             img, m, tgt = img.to(dev), m.to(dev), tgt.to(dev)
             out = Gp(img, m)
@@ -326,9 +360,16 @@ def main():
             break
     # the adversarial phase can raise L1 a little while looking sharper: export the last one, keep best too
     G.load_state_dict(torch.load(os.path.join(a.out, 'fill-last.pt'), map_location=dev))
-    export(G.cpu().eval(), a.out)
+    G.load_state_dict(torch.load(os.path.join(a.out, 'fill-best.pt' if migan else 'fill-last.pt'), map_location=dev))
+    if migan:
+        export_migan(G.cpu().eval(), a.out)
+    else:
+        export(G.cpu().eval(), a.out)
     preview(G, vdl, a.out)
-    json.dump({'best_hole_error': best, 'epochs_done': ep + 1, 'train': len(tr)}, open(os.path.join(a.out, 'fill-report.json'), 'w'), indent=1)
+    rep = {'best_hole_error': best, 'epochs_done': ep + 1, 'train': len(tr)}
+    if migan:
+        rep['before_hole_error'] = float(np.mean(base))
+    json.dump(rep, open(os.path.join(a.out, 'fill-report.json'), 'w'), indent=1)
     print('done')
 
 
@@ -346,6 +387,19 @@ def export(G, out):
     except Exception as ex:
         print('fp16 skipped', ex)
     print('saved', p, os.path.getsize(p) // 1024, 'KB')
+
+
+def export_migan(G, out):
+    """same file format as vendor/ai/migan.0 + .1 (fp32, split in two halves for Cloudflare's 25 MB limit)"""
+    import torch
+    x = torch.rand(1, 4, 512, 512) * 2 - 1
+    p = os.path.join(out, 'migan-shoof.onnx')
+    torch.onnx.export(G.core, (x,), p, input_names=['input'], output_names=['output'], opset_version=17, dynamo=False)
+    b = open(p, 'rb').read()
+    h = len(b) // 2
+    open(os.path.join(out, 'migan.0'), 'wb').write(b[:h])
+    open(os.path.join(out, 'migan.1'), 'wb').write(b[h:])
+    print('saved', p, len(b) // 1024, 'KB (+ migan.0 / migan.1)')
 
 
 def preview(G, vdl, out):
