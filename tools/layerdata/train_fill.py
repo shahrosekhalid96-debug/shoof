@@ -309,7 +309,7 @@ def main():
                     for i, m, t in torch.utils.data.DataLoader(FillData(val, a.size, 99), batch_size=a.batch)]
         print(f'== before fine-tuning: hole error {np.mean(base):.4f}', flush=True)
     print('generator', sum(p.numel() for p in G.parameters()) / 1e6, 'M params')
-    if torch.cuda.device_count() > 1:
+    if torch.cuda.device_count() > 1 and not migan:     # MI-GAN is a TorchScript module: DataParallel can't copy it
         Gp, Dp = torch.nn.DataParallel(G), torch.nn.DataParallel(D)
     else:
         Gp, Dp = G, D
