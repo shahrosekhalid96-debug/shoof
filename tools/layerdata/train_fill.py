@@ -251,6 +251,8 @@ class VGGLoss:
     def __init__(s, dev):
         import torch, torchvision
         try:
+            if os.environ.get('SHOOF_NO_VGG'):
+                raise RuntimeError('perceptual loss off')
             v = torchvision.models.vgg16(weights=torchvision.models.VGG16_Weights.IMAGENET1K_V1).features[:23].to(dev).eval()
         except Exception:
             v = None                               # no internet: perceptual loss off
@@ -288,6 +290,7 @@ def main():
     ap.add_argument('--hours', type=float, default=10.5, help='stop and export before Kaggle\'s 12 h limit')
     ap.add_argument('--init', default='', help='migan = fine-tune the MI-GAN the app already uses (recommended)')
     a = ap.parse_args()
+    os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')
     import torch
     os.makedirs(a.out, exist_ok=True)
     dev = 'cuda' if torch.cuda.is_available() else 'cpu'
@@ -308,6 +311,7 @@ def main():
             base = [((torch.abs(G(i.to(dev), m.to(dev)) - t.to(dev)) * m.to(dev)).sum() / (m.sum() * 3 + 1)).item()
                     for i, m, t in torch.utils.data.DataLoader(FillData(val, a.size, 99), batch_size=a.batch)]
         print(f'== before fine-tuning: hole error {np.mean(base):.4f}', flush=True)
+        torch.save(G.state_dict(), os.path.join(a.out, 'fill-best.pt'))   # the result can never be worse than stock MI-GAN
     print('generator', sum(p.numel() for p in G.parameters()) / 1e6, 'M params')
     if torch.cuda.device_count() > 1 and not migan:     # MI-GAN is a TorchScript module: DataParallel can't copy it
         Gp, Dp = torch.nn.DataParallel(G), torch.nn.DataParallel(D)
@@ -317,31 +321,46 @@ def main():
     od = torch.optim.AdamW(D.parameters(), a.lr, betas=(0.5, 0.9))
     vgg = VGGLoss(dev)
     dl = torch.utils.data.DataLoader(FillData(tr, a.size, 1), batch_size=a.batch, shuffle=True, num_workers=a.workers, drop_last=True, persistent_workers=a.workers > 0)
-    vdl = torch.utils.data.DataLoader(FillData(val, a.size, 99), batch_size=a.batch, num_workers=0)
-    t0, best, step = time.time(), 1e9, 0
+    vdl = torch.utils.data.DataLoader(FillData(val, a.size, 99), batch_size=min(a.batch, 4), num_workers=0)
+    t0, best, step = time.time(), (float(np.mean(base)) if migan else 1e9), 0
+    mb = a.batch
     for ep in range(a.epochs):
         G.train(); D.train()
         adv_on = ep >= (0 if migan else 1)
-        for img, m, tgt in dl:
-            img, m, tgt = img.to(dev), m.to(dev), tgt.to(dev)
-            out = Gp(img, m)
-            if adv_on:
-                od.zero_grad()
-                dr = Dp(torch.cat([tgt, m], 1)); df = Dp(torch.cat([out.detach(), m], 1))
-                ld = torch.relu(1 - dr).mean() + torch.relu(1 + df).mean()
-                ld.backward(); od.step()
-            og.zero_grad()
-            hole = (torch.abs(out - tgt) * m).sum() / (m.sum() * 3 + 1)
-            valid = (torch.abs(out - tgt) * (1 - m)).mean()
-            lg = 6 * hole + valid + 0.1 * vgg(out, tgt)
-            if adv_on:
-                lg = lg + 0.01 * (-Dp(torch.cat([out, m], 1)).mean())
-            lg.backward(); og.step()
-            step += 1
-            if step % 200 == 0:
-                print(f'ep {ep} step {step} hole L1 {hole.item():.4f} {(time.time() - t0) / 3600:.2f} h', flush=True)
-            if time.time() - t0 > a.hours * 3600:
-                break
+        for IMG, M, TGT in dl:
+          i0 = 0
+          while i0 < IMG.shape[0]:            # micro-batches: on "out of memory" the piece size halves and it carries on
+            img, m, tgt = IMG[i0:i0 + mb].to(dev), M[i0:i0 + mb].to(dev), TGT[i0:i0 + mb].to(dev)
+            try:
+                out = Gp(img, m)
+                if adv_on:
+                    od.zero_grad()
+                    dr = Dp(torch.cat([tgt, m], 1)); df = Dp(torch.cat([out.detach(), m], 1))
+                    ld = torch.relu(1 - dr).mean() + torch.relu(1 + df).mean()
+                    ld.backward(); od.step()
+                og.zero_grad()
+                hole = (torch.abs(out - tgt) * m).sum() / (m.sum() * 3 + 1)
+                valid = (torch.abs(out - tgt) * (1 - m)).mean()
+                lg = 6 * hole + valid + 0.1 * vgg(out, tgt)
+                if adv_on:
+                    lg = lg + 0.01 * (-Dp(torch.cat([out, m], 1)).mean())
+                lg.backward(); og.step()
+            except torch.OutOfMemoryError:
+                if mb == 1:
+                    raise
+                del img, m, tgt
+                out = lg = ld = None
+                og.zero_grad(set_to_none=True); od.zero_grad(set_to_none=True)
+                torch.cuda.empty_cache()
+                mb = max(1, mb // 2)
+                print('GPU memory full: training', mb, 'pictures at a time', flush=True)
+                continue
+            i0 += mb
+          step += 1
+          if step % 200 == 0:
+              print(f'ep {ep} step {step} hole L1 {hole.item():.4f} {(time.time() - t0) / 3600:.2f} h', flush=True)
+          if time.time() - t0 > a.hours * 3600:
+              break
         G.eval()
         with torch.no_grad():
             err = []
