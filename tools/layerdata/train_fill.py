@@ -323,7 +323,9 @@ def main():
     dl = torch.utils.data.DataLoader(FillData(tr, a.size, 1), batch_size=a.batch, shuffle=True, num_workers=a.workers, drop_last=True, persistent_workers=a.workers > 0)
     vdl = torch.utils.data.DataLoader(FillData(val, a.size, 99), batch_size=min(a.batch, 4), num_workers=0)
     t0, best, step = time.time(), (float(np.mean(base)) if migan else 1e9), 0
-    mb = a.batch
+    mb = min(a.batch, 4) if migan else a.batch
+    if migan and dev == 'cuda':
+        torch.cuda.empty_cache()
     for ep in range(a.epochs):
         G.train(); D.train()
         adv_on = ep >= (0 if migan else 1)
@@ -345,8 +347,8 @@ def main():
                 if adv_on:
                     lg = lg + 0.01 * (-Dp(torch.cat([out, m], 1)).mean())
                 lg.backward(); og.step()
-            except torch.OutOfMemoryError:
-                if mb == 1:
+            except (torch.OutOfMemoryError, RuntimeError) as ex:     # TorchScript reports it as a RuntimeError
+                if 'out of memory' not in str(ex) or mb == 1:
                     raise
                 del img, m, tgt
                 out = lg = ld = None
